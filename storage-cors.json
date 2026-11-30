@@ -1,0 +1,8 @@
+[
+  {
+    "origin": ["https://etwiz.space", "https://www.etwiz.space"],
+    "method": ["GET"],
+    "responseHeader": ["Content-Type", "Authorization"],
+    "maxAgeSeconds": 3600
+  }
+]

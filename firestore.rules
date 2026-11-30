@@ -797,6 +797,47 @@ service cloud.firestore {
       allow delete: if (isMentorEmail() && resource.data.authorUid == request.auth.uid) || isAdmin();
     }
 
+    // ETW University activity feed: a mentor's new lesson, PDF, 1-on-1 slot or
+    // shared playbook. The journal shows each one to members as an in-app
+    // notification with the mentor's profile. Readable by the same people as
+    // the library; only a listed mentor can post, only as themselves, only
+    // "now" (no back- or future-dated posts), and posts can't be edited.
+    function uniFeedOk(d) {
+      return d.keys().hasOnly(['kind', 'refId', 'title', 'authorUid', 'authorName', 'authorPhoto', 'createdAt', 'startMs', 'durationMin'])
+          && d.kind in ['pdf', 'video', 'slot', 'playbook']
+          && d.authorUid == request.auth.uid
+          && d.refId is string && d.refId.size() > 0 && d.refId.size() <= 160
+          && d.get('title', '') is string && d.get('title', '').size() <= 140
+          && d.get('authorName', '') is string && d.get('authorName', '').size() <= 80
+          && (d.get('authorPhoto', '') == ''
+              || (d.get('authorPhoto', '') is string && d.get('authorPhoto', '').size() <= 1000
+                  && d.get('authorPhoto', '').matches('^https://[^ "<>]+$')))
+          && d.createdAt is int
+          && d.createdAt > request.time.toMillis() - 21600000
+          && d.createdAt < request.time.toMillis() + 21600000
+          && d.get('startMs', 0) is int
+          && d.get('durationMin', 0) is int;
+    }
+    match /uniFeed/{id} {
+      allow read: if hasSub() || isMentorEmail() || isAdmin();
+      allow create: if isMentorEmail() && uniFeedOk(request.resource.data);
+      allow delete: if (isAuthed() && resource.data.authorUid == request.auth.uid) || isAdmin();
+    }
+
+    // Playbooks a mentor shares in ETW University: uniPlaybooks/{mentor uid} =
+    // { shareIds: [publicShares ids], updatedAt }. Members open them read only
+    // (the playbooks themselves stay in publicShares, members-only as before).
+    match /uniPlaybooks/{uid} {
+      allow read: if hasSub() || isMentorEmail() || isAdmin();
+      allow create, update: if isMentorEmail() && request.auth.uid == uid
+                    && request.resource.data.keys().hasOnly(['shareIds', 'updatedAt'])
+                    && request.resource.data.shareIds is list
+                    && request.resource.data.shareIds.size() >= 1
+                    && request.resource.data.shareIds.size() <= 20
+                    && request.resource.data.updatedAt is int;
+      allow delete: if (isAuthed() && request.auth.uid == uid) || isAdmin();
+    }
+
     // ETW SPACES: live group rooms hosted by mentors, open to EVERY active
     // subscriber (Essential + Pro) — unlike 1-on-1 mentorship, which is Pro.
     function canUseSpaces() {
