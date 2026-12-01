@@ -21,18 +21,22 @@ service firebase.storage {
     }
 
     // Same mentor allowlist as isMentorEmail() in firestore.rules.
+    // Verified addresses only: anyone can sign up with an address they don't own.
+    function verifiedEmail() {
+      return request.auth.token.get('email_verified', false) == true
+          ? request.auth.token.get('email', '') : '';
+    }
     function isMentorEmail() {
       return isAuthed()
-          && request.auth.token.email != null
-          && request.auth.token.email.lower()
+          && verifiedEmail() != ''
+          && verifiedEmail().lower()
                in firestore.get(/databases/(default)/documents/etwConfig/mentors).data.emails;
     }
 
     // Keep in sync with isAdmin() in firestore.rules.
     function isAdmin() {
       return isAuthed() && (
-        ('email' in request.auth.token
-          && request.auth.token.email in ['nekesasarah847@gmail.com'])
+        verifiedEmail() in ['nekesasarah847@gmail.com']
         || firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
       );
     }

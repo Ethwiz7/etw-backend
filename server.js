@@ -1745,9 +1745,26 @@ function ownActionLink(firebaseLink, mode) {
 // account exists (no account enumeration). Only when the account exists but
 // Brevo could not send does it answer 502, so the page can fall back to
 // Firebase's own email instead of telling the user to wait for nothing.
+// Per-address limit, on top of the per-IP authLimiter: at most one reset email a
+// minute and 5 an hour to any one inbox, so the form cannot be used to flood
+// someone's mailbox (or burn the Brevo quota / sender reputation).
+const RESET_SENT = new Map();   // email -> [timestamps]
+function resetAllowed(addr) {
+  const now = Date.now(), hour = 3600 * 1000;
+  const list = (RESET_SENT.get(addr) || []).filter((t) => now - t < hour);
+  if (list.length >= 5 || (list.length && now - list[list.length - 1] < 60 * 1000)) { RESET_SENT.set(addr, list); return false; }
+  list.push(now); RESET_SENT.set(addr, list);
+  if (RESET_SENT.size > 5000) for (const [k, v] of RESET_SENT) if (!v.length || now - v[v.length - 1] > hour) RESET_SENT.delete(k);
+  return true;
+}
+// A send that failed does not count: the trader may try again straight away.
+function resetUndo(addr) { const l = RESET_SENT.get(addr); if (l && l.length) l.pop(); }
+
 app.post('/api/auth/send-reset', authLimiter, async (req, res) => {
   const addr = String((req.body && req.body.email) || '').trim().toLowerCase();
   if (!addr || addr.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) return res.status(400).json({ error: 'A valid email is required.' });
+  // A repeat within the minute: the first email is already on its way.
+  if (!resetAllowed(addr)) return res.json({ ok: true, throttled: true });
   let user = null;
   try { user = await admin.auth().getUserByEmail(addr); }
   catch (e) {
@@ -1755,12 +1772,15 @@ app.post('/api/auth/send-reset', authLimiter, async (req, res) => {
     // Any other failure (credentials, quota, network) used to be answered "ok" too, so the
     // page told the trader an email was coming when nothing was sent. Say it failed instead.
     console.error('send-reset lookup:', e.message);
+    resetUndo(addr);
     return res.status(502).json({ error: 'Could not look up the account' });
   }
   try {
     const link = ownActionLink(await admin.auth().generatePasswordResetLink(addr, actionSettings), 'resetPassword');
     const hasPassword = (user.providerData || []).some((p) => p.providerId === 'password');
-    const hi = user.displayName ? 'Hi ' + escapeHtml(user.displayName.split(' ')[0]) + ',' : 'Hi,';
+    const first = user.displayName ? user.displayName.split(' ')[0] : '';
+    const hi = first ? 'Hi ' + escapeHtml(first) + ',' : 'Hi,';
+    const hiText = first ? 'Hi ' + first + ',' : 'Hi,';   // plain-text copy: no HTML escaping
     const sent = await email.sendEmail({
       to: user.email || addr, toName: user.displayName || '',
       subject: hasPassword ? 'Reset your ETW Journal password' : 'Set a password for your ETW Journal account',
@@ -1769,12 +1789,13 @@ app.post('/api/auth/send-reset', authLimiter, async (req, res) => {
         `<p>If you didn't ask for this, ignore this email: your password stays the same.</p>`,
         hasPassword ? 'Choose a new password' : 'Set my password', link),
       // A plain-text part next to the HTML is part of what keeps mail out of spam.
-      text: `${hi}\n\nWe received a request to ${hasPassword ? 'reset the password for' : 'add a password to'} your ETW Journal account (${user.email || addr}).\n\nChoose a new password here (works once, expires in 1 hour):\n${link}\n\nIf you didn't ask for this, ignore this email: your password stays the same.\n\nETW Journal`,
+      text: `${hiText}\n\nWe received a request to ${hasPassword ? 'reset the password for' : 'add a password to'} your ETW Journal account (${user.email || addr}).\n\nChoose a new password here (works once, expires in 1 hour):\n${link}\n\nIf you didn't ask for this, ignore this email: your password stays the same.\n\nETW Journal`,
     });
-    if (!sent) return res.status(502).json({ error: 'Email send failed' });
+    if (!sent) { resetUndo(addr); return res.status(502).json({ error: 'Email send failed' }); }
     res.json({ ok: true, sent: true });
   } catch (e) {
     console.error('send-reset:', e.message);
+    resetUndo(addr);
     res.status(502).json({ error: 'Could not send the reset email' });
   }
 });
@@ -2217,6 +2238,14 @@ async function grantSubscription(uid, plan, cycle, extra = {}, keepExpiresAt = 0
       if (bankUsed) doc.referral.bankedDays = admin.firestore.FieldValue.increment(-bankUsed);
     }
     await db.collection('users').doc(uid).set(doc, { merge: true });
+    // The sale that backs this access, kept where no browser can write
+    // (users/{uid}/private is sealed by the rules). Refunds check this, not the
+    // profile's subscription mirror.
+    if (extra && extra.saleId) {
+      await db.collection('users').doc(uid).collection('private').doc('billing')
+        .set({ saleId: String(extra.saleId), provider: extra.provider || null, at: now }, { merge: true })
+        .catch((e) => console.error('[billing] could not record backing sale for', uid + ':', e.message));
+    }
     // Pro → resume any MT5 Direct account held for the plan; Essential → hold it.
     setTimeout(() => { enforceDirectPlan(uid).catch(() => {}); }, 1500);
     return expiresAt;
@@ -2428,6 +2457,24 @@ app.all('/api/cron/subscriptions', authLimiter, async (req, res) => {
 // it thinks failed, and every recurring membership charge arrives as a NEW sale
 // id — so a GRANTED doc means "this exact charge is handled", while renewals
 // still land as fresh grants that push expiresAt forward.
+// The Gumroad sale that backs a uid's current access (server-only records).
+async function backingSaleId(uid) {
+  try {
+    const b = await db.collection('users').doc(uid).collection('private').doc('billing').get();
+    if (b.exists && b.data().saleId) return String(b.data().saleId);
+  } catch (e) { console.warn('[billing] read failed for', uid + ':', e.message); }
+  try {
+    const q = await db.collection('gumroadSales').where('uid', '==', uid).limit(200).get();
+    let best = null;
+    q.docs.forEach((d) => {
+      const x = d.data() || {};
+      if (x.status !== 'GRANTED' || x.kind === 'tokens') return;
+      if (!best || Number(x.at || 0) > best.at) best = { id: d.id, at: Number(x.at || 0) };
+    });
+    return best ? best.id : null;
+  } catch (e) { console.warn('[billing] sale lookup failed for', uid + ':', e.message); return null; }
+}
+
 async function settleGumroadSale(saleId, ping) {
   const ref = db.collection('gumroadSales').doc(saleId);
   const seen = await ref.get();
@@ -2460,9 +2507,14 @@ async function settleGumroadSale(saleId, ping) {
       return { ok: true, recovered };
     }
 
-    const snap = await db.collection('users').doc(granted.uid).get();
-    const sub = (snap.exists && snap.data().subscription) || {};
-    const backsAccess = sub.saleId === saleId && sub.status === 'active';
+    // Which sale backs the current access comes from server-only records:
+    // users/{uid}/private/billing (written at grant time), or for grants made
+    // before that existed, the latest sale we GRANTED to this uid. Never from
+    // users/{uid}.subscription, which the owner could once edit to dodge this.
+    const backing = await backingSaleId(granted.uid);
+    const u = await admin.auth().getUser(granted.uid).catch(() => null);
+    const live = !!(u && u.customClaims && u.customClaims.subscribed === true);
+    const backsAccess = live && backing === saleId;
     if (backsAccess) {
       await revokeSubscription(granted.uid, { reason: kind, saleId });
       console.log('[gumroad] revoked access for', granted.uid, 'after', kind, 'of sale', saleId);
@@ -3572,7 +3624,8 @@ app.post('/api/admin/tokens', authLimiter, requireAdmin, async (req, res) => {
 app.get('/api/subscribe/me', requireAuth, async (req, res) => {
   try {
     const user = await admin.auth().getUser(req.uid);
-    if (isComp(user.email)) {
+    // Verified only: anyone can sign up with an address they don't own.
+    if (user.emailVerified === true && isComp(user.email)) {
       const c = user.customClaims || {};
       // Re-grant when the claim is MISSING **or EXPIRED**. Checking only
       // !c.subscribed left comp accounts stranded after a year: the claim keeps
